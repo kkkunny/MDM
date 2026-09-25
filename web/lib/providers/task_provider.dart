@@ -155,14 +155,51 @@ class TaskProvider extends ChangeNotifier {
     });
   }
 
-  /// 操作单个任务，删除时同时从本地列表移除
+  /// 操作单个任务：先本地乐观更新，请求失败时回滚。
+  /// 删除/重试要等下游重建任务，直接乐观移除；服务端乐观覆盖与 SSE 会继续校正
   Future<void> operateTask(String id, Operate operate) async {
-    await operateTasks(OperateTasksRequest(ids: [id], operate: operate));
-    if (operate == Operate.OpDelete) {
-      _tasks.removeWhere((t) => t.id == id);
+    final index = _tasks.indexWhere((t) => t.id == id);
+    final original = index >= 0 ? _tasks[index] : null;
+    final originalPhase = original?.phase;
+    final removeLocally = operate == Operate.OpDelete || operate == Operate.OpRetry;
+
+    if (removeLocally) {
+      if (original != null) {
+        _tasks.removeWhere((t) => t.id == id);
+        notifyListeners();
+      }
+    } else if (original != null) {
+      final phase = _optimisticPhase(original.phase, operate);
+      if (phase != null && phase != original.phase) {
+        original.phase = phase;
+        notifyListeners();
+      }
+    }
+
+    try {
+      await operateTasks(OperateTasksRequest(ids: [id], operate: operate));
+    } catch (e) {
+      // 请求失败，回滚本地乐观状态，等 SSE 校正
+      if (removeLocally) {
+        if (original != null && !_tasks.any((t) => t.id == id)) {
+          _tasks
+            ..add(original)
+            ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        }
+      } else if (original != null && originalPhase != null) {
+        final current = _tasks.firstWhere((t) => t.id == id, orElse: () => original);
+        current.phase = originalPhase;
+      }
       notifyListeners();
+      rethrow;
     }
   }
+
+  TaskPhase? _optimisticPhase(TaskPhase phase, Operate operate) => switch (operate) {
+        Operate.OpPause => phase.isUpload ? TaskPhase.TpUpPaused : TaskPhase.TpDownPaused,
+        Operate.OpResume => phase.isUpload ? TaskPhase.TpUpQueued : TaskPhase.TpDownQueued,
+        _ => null,
+      };
 
   void toggleFilter({required bool download, required TaskStatusFilter status}) {
     if (download) {

@@ -2,140 +2,94 @@ package task
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
-
-	stlslices "github.com/kkkunny/stl/container/slices"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/kkkunny/MDM/config"
 	"github.com/kkkunny/MDM/model/dto"
-	"github.com/kkkunny/MDM/model/vo"
 )
 
-// pushInterval 后端向下游拉取并推送的间隔
-const pushInterval = time.Second * 2
+// 推送轮询策略：
+//   - fast：存在活跃任务或刚发生过用户操作（settle 窗口）时快速拉取，保证状态变化及时下发
+//   - slow：全部空闲时退避，降低下游压力
+const (
+	pushFastInterval   = time.Millisecond * 500
+	pushSlowInterval   = time.Second * 5
+	pushSettleDuration = time.Second * 3
 
-// pushHeartbeatInterval SSE 心跳间隔
-const pushHeartbeatInterval = time.Second * 15
+	// PushHeartbeatInterval SSE 心跳间隔
+	PushHeartbeatInterval = time.Second * 15
+)
 
-// PushHeartbeatInterval SSE 心跳间隔
-const PushHeartbeatInterval = pushHeartbeatInterval
-
-// fullSnapshotInterval 周期性全量推送间隔，用于客户端自愈
-const fullSnapshotInterval = time.Second * 30
-
-// 通知队列，当有更新时被触发
+// pushWakeCh 通知队列，当有更新时被触发
 var pushWakeCh = make(chan struct{}, 1)
+
+// lastNotifyAtNano 最近一次任务变更通知时间，用于判断 settle 窗口
+var lastNotifyAtNano atomic.Int64
 
 // NotifyTasksChanged 唤醒推送循环，立即拉取并推送最新任务数据
 func NotifyTasksChanged() {
+	lastNotifyAtNano.Store(time.Now().UnixNano())
 	select {
 	case pushWakeCh <- struct{}{}:
 	default:
 	}
 }
 
-// 上次推送的任务
-var lastPushTasks []dto.Task
-
-// StartPushLoop 启动后台推送循环，任务数据变化时广播增量给所有 SSE 订阅者
+// StartPushLoop 启动后台推送循环，任务数据变化时通过 PushHub 广播给所有 SSE 订阅者
 func StartPushLoop(ctx context.Context) {
-	var err error
-	lastPushTasks, err = GetAllTasks(ctx)
+	tasks, err := GetAllTasks(ctx, true)
 	if err != nil {
 		panic(err)
 	}
-	lastFullAt := time.Now()
+	pushHub.Update(tasks)
 
-	ticker := time.NewTicker(pushInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(nextPushInterval(tasks))
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		case <-pushWakeCh:
+			drainTimer(timer)
 		}
 
 		latestTasks, err := GetAllTasks(ctx, true)
 		if err != nil {
 			_ = config.Logger.Error(err)
+			resetTimer(timer, nextPushInterval(nil))
 			continue
 		}
-
-		var event *vo.TaskEvent
-		forceFull := time.Since(lastFullAt) >= fullSnapshotInterval
-		if forceFull {
-			event = &vo.TaskEvent{
-				Type:  vo.TaskEventType_TetFull,
-				Tasks: stlslices.Map(latestTasks, func(_ int, t dto.Task) *vo.Task { return t.ToVO() }),
-			}
-		} else {
-			event, err = getDiffTaskEvent(ctx, latestTasks)
-		}
-		if err != nil {
-			_ = config.Logger.Error(err)
-			continue
-		} else if event == nil {
-			continue
-		}
-
-		lastPushTasks = latestTasks
-		if forceFull {
-			lastFullAt = time.Now()
-		}
-		tasksNotifier.Publish(event)
+		pushHub.Update(latestTasks)
+		resetTimer(timer, nextPushInterval(latestTasks))
 	}
 }
 
-// GetLastPushTaskEvent 获取最新一次推送的全量任务事件
-func GetLastPushTaskEvent() *vo.TaskEvent {
-	return &vo.TaskEvent{
-		Type:  vo.TaskEventType_TetFull,
-		Tasks: stlslices.Map(lastPushTasks, func(_ int, t dto.Task) *vo.Task { return t.ToVO() }),
+// nextPushInterval 根据当前任务与最近的用户操作计算下一轮拉取间隔
+func nextPushInterval(tasks []dto.Task) time.Duration {
+	if time.Since(time.Unix(0, lastNotifyAtNano.Load())) < pushSettleDuration {
+		return pushFastInterval
 	}
+	for _, task := range tasks {
+		if isActivePhase(task.Phase()) {
+			return pushFastInterval
+		}
+	}
+	return pushSlowInterval
 }
 
-// 对比上次快照，产出增量事件
-func getDiffTaskEvent(ctx context.Context, latestTasks []dto.Task) (*vo.TaskEvent, error) {
-	latestTaskID2Tasks := stlslices.ToMap(latestTasks, func(task dto.Task) (string, dto.Task) {
-		return task.ID(), task
-	})
-	lastTaskID2Tasks := stlslices.ToMap(lastPushTasks, func(task dto.Task) (string, dto.Task) {
-		return task.ID(), task
-	})
+func resetTimer(timer *time.Timer, d time.Duration) {
+	drainTimer(timer)
+	timer.Reset(d)
+}
 
-	diffIDs := make([]string, 0, len(latestTasks))
-	removalIDs := make([]string, 0, len(latestTasks))
-	for _, lastTask := range lastPushTasks {
-		id := lastTask.ID()
-		if latestTask, ok := latestTaskID2Tasks[id]; ok {
-			if !proto.Equal(latestTask.ToVO(), lastTask.ToVO()) {
-				diffIDs = append(diffIDs, id)
-			}
-		} else {
-			removalIDs = append(removalIDs, id)
+func drainTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
-	// 新增任务
-	for _, latestTask := range latestTasks {
-		id := latestTask.ID()
-		if _, ok := lastTaskID2Tasks[id]; !ok {
-			diffIDs = append(diffIDs, id)
-		}
-	}
-
-	if len(diffIDs) == 0 && len(removalIDs) == 0 {
-		return nil, nil
-	}
-
-	diffTasks := stlslices.Filter(latestTasks, func(_ int, task dto.Task) bool {
-		return stlslices.Contain(diffIDs, task.ID())
-	})
-	return &vo.TaskEvent{
-		Type:       vo.TaskEventType_TetUpsert,
-		Tasks:      stlslices.Map(diffTasks, func(_ int, t dto.Task) *vo.Task { return t.ToVO() }),
-		RemovedIds: removalIDs,
-	}, nil
 }

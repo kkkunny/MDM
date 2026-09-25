@@ -26,8 +26,12 @@ func TaskEvents(c *echo.Context) error {
 	// 清除 Echo 默认的 WriteTimeout（30s），否则 SSE 长连接会被服务端关闭
 	_ = flusher.SetWriteDeadline(time.Time{})
 
+	// 订阅与快照在同一把锁内获取，保证快照与后续增量无缝衔接、不丢中间变更
+	sub, snapshot := taskSvr.SubscribeTasks()
+	defer sub.Close()
+
 	// 连接建立即推送当前快照
-	if err := writeEventData(w, taskSvr.GetLastPushTaskEvent()); err != nil {
+	if err := writeEventData(w, snapshot); err != nil {
 		_ = config.Logger.Error(err)
 		return err
 	}
@@ -35,9 +39,6 @@ func TaskEvents(c *echo.Context) error {
 		_ = config.Logger.Error(err)
 		return err
 	}
-
-	events, unsubscribe := taskSvr.SubscribeTasks()
-	defer unsubscribe()
 
 	heartbeat := time.NewTicker(taskSvr.PushHeartbeatInterval)
 	defer heartbeat.Stop()
@@ -52,9 +53,10 @@ func TaskEvents(c *echo.Context) error {
 				return err
 			}
 			_ = flusher.Flush()
-		case event, ok := <-events:
-			if !ok {
-				return nil
+		case <-sub.Wake():
+			event := sub.TakeEvent()
+			if event == nil {
+				continue
 			}
 			if err := writeEventData(w, event); err != nil {
 				_ = config.Logger.Error(err)

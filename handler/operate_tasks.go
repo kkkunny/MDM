@@ -40,6 +40,8 @@ func OperateTasks(c *echo.Context) error {
 	}
 
 	ids := req.GetIds()
+	// 乐观覆盖需要面向前端的原始 id，重映射后的下游 id 无法命中本地状态
+	originIDs := stlslices.Clone(ids)
 	d, err := db.NewTasksDal(ctx)
 	if err != nil {
 		return err
@@ -65,6 +67,7 @@ func OperateTasks(c *echo.Context) error {
 		return err
 	}
 
+	taskSvr.ApplyOptimistic(req.GetOperate(), originIDs...)
 	taskSvr.NotifyTasksChanged()
 
 	return c.String(http.StatusOK, http.StatusText(http.StatusOK))
