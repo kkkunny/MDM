@@ -31,12 +31,14 @@ class AppDialog extends StatelessWidget {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: Text(cancelText, style: TextStyle(color: kLightTextSecondary)),
+            child: Text(cancelText, style: const TextStyle(color: kTextSecondary)),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(context, true),
             style: ElevatedButton.styleFrom(
               backgroundColor: confirmColor,
+              foregroundColor: Colors.white,
+              elevation: 0,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
             ),
             child: Text(confirmText),
@@ -49,11 +51,11 @@ class AppDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      backgroundColor: kLightSurface,
+      backgroundColor: kSurface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-      title: Text(title, style: const TextStyle(color: kLightText)),
+      title: Text(title, style: const TextStyle(color: kText)),
       content: customContent ??
-          (content != null ? Text(content!, style: TextStyle(color: kLightTextSecondary)) : null),
+          (content != null ? Text(content!, style: const TextStyle(color: kTextSecondary)) : null),
       actions: actions,
     );
   }

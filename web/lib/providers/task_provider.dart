@@ -2,30 +2,37 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:mdm/apis/mdm/events.dart';
 import 'package:mdm/apis/mdm/task.dart';
-import 'package:mdm/models/vo/task.pb.dart' hide DownloadStats;
 import 'package:mdm/models/task.dart';
+import 'package:mdm/models/vo/task.pb.dart';
 
-enum FilterType {
-  dlRunning,
-  dlCompleted,
-  dlPaused,
-  dlFailed,
-  ulRunning,
-  ulCompleted,
-  ulPaused,
-  ulFailed,
-}
+/// 单栏内的状态筛选（等待/进行中/暂停/失败/完成）
+enum TaskStatusFilter { queued, running, paused, failed, completed }
 
-extension FilterTypeExtension on FilterType {
-  List<TaskPhase> get phases => switch (this) {
-    FilterType.dlRunning => [TaskPhase.TpDownRunning, TaskPhase.TpDownQueued],
-    FilterType.dlCompleted => [TaskPhase.TpDownCompleted],
-    FilterType.dlPaused => [TaskPhase.TpDownPaused],
-    FilterType.dlFailed => [TaskPhase.TpDownFailed],
-    FilterType.ulRunning => [TaskPhase.TpUpRunning, TaskPhase.TpUpQueued],
-    FilterType.ulCompleted => [TaskPhase.TpUpCompleted],
-    FilterType.ulPaused => [TaskPhase.TpUpPaused],
-    FilterType.ulFailed => [TaskPhase.TpUpFailed],
+extension TaskStatusFilterExtension on TaskStatusFilter {
+  String labelFor({required bool download}) => switch (this) {
+    TaskStatusFilter.queued => '等待',
+    TaskStatusFilter.running => download ? '下载中' : '上传中',
+    TaskStatusFilter.paused => '暂停',
+    TaskStatusFilter.failed => '失败',
+    TaskStatusFilter.completed => '完成',
+  };
+
+  Set<TaskPhase> phasesFor({required bool download}) => switch (this) {
+    TaskStatusFilter.queued => {
+      download ? TaskPhase.TpDownQueued : TaskPhase.TpUpQueued,
+    },
+    TaskStatusFilter.running => {
+      download ? TaskPhase.TpDownRunning : TaskPhase.TpUpRunning,
+    },
+    TaskStatusFilter.paused => {
+      download ? TaskPhase.TpDownPaused : TaskPhase.TpUpPaused,
+    },
+    TaskStatusFilter.failed => {
+      download ? TaskPhase.TpDownFailed : TaskPhase.TpUpFailed,
+    },
+    TaskStatusFilter.completed => {
+      download ? TaskPhase.TpDownCompleted : TaskPhase.TpUpCompleted,
+    },
   };
 }
 
@@ -35,36 +42,50 @@ class TaskProvider extends ChangeNotifier {
   List<Task> _tasks = [];
   bool _isLoading = true;
   String? _error;
-  FilterType _currentFilter = FilterType.dlRunning;
+  TaskStatusFilter? _dlFilter;
+  TaskStatusFilter? _ulFilter;
   String _searchQuery = '';
-  Set<String> _selectedTaskIds = {};
   StreamSubscription? _eventSubscription;
   Timer? _reconnectTimer;
   bool _disposed = false;
 
-  List<Task> get tasks => _filteredTasks;
+  /// 下载任务（已套用搜索与本栏筛选）
+  List<Task> get downloadTasks => _filterTasks(download: true);
+
+  /// 上传任务（已套用搜索与本栏筛选）
+  List<Task> get uploadTasks => _filterTasks(download: false);
+
   bool get isLoading => _isLoading;
   String? get error => _error;
-  FilterType get currentFilter => _currentFilter;
+  TaskStatusFilter? get dlFilter => _dlFilter;
+  TaskStatusFilter? get ulFilter => _ulFilter;
   String get searchQuery => _searchQuery;
-  Set<String> get selectedTaskIds => _selectedTaskIds;
-  bool get hasSelection => _selectedTaskIds.isNotEmpty;
   bool get isConnected => !_isLoading && _error == null;
+  OverviewStats get overview => OverviewStats.fromTasks(_tasks);
+  int get totalCount => _tasks.length;
 
-  DownloadStats get stats => DownloadStats.fromTasks(_tasks);
+  TaskStatusFilter? filterOf({required bool download}) =>
+      download ? _dlFilter : _ulFilter;
 
-  int getTaskCount(FilterType filter) {
-    return _tasks.where((t) => filter.phases.contains(t.phase)).length;
+  /// 某栏在指定状态下的任务数，status 为 null 时表示全部
+  int countOf({required bool download, TaskStatusFilter? status}) {
+    final phases = status?.phasesFor(download: download);
+    return _tasks.where((task) {
+      if (download ? !task.phase.isDownload : !task.phase.isUpload) return false;
+      return phases == null || phases.contains(task.phase);
+    }).length;
   }
 
-  List<Task> get _filteredTasks {
-    var filtered = _tasks.where((t) => _currentFilter.phases.contains(t.phase)).toList();
-    if (_searchQuery.isNotEmpty) {
-      filtered = filtered
-          .where((t) => t.name.toLowerCase().contains(_searchQuery.toLowerCase()))
-          .toList();
-    }
-    return filtered;
+  List<Task> _filterTasks({required bool download}) {
+    final filter = filterOf(download: download);
+    final phases = filter?.phasesFor(download: download);
+    final query = _searchQuery.trim().toLowerCase();
+    return _tasks.where((task) {
+      if (download ? !task.phase.isDownload : !task.phase.isUpload) return false;
+      if (phases != null && !phases.contains(task.phase)) return false;
+      if (query.isNotEmpty && !task.name.toLowerCase().contains(query)) return false;
+      return true;
+    }).toList();
   }
 
   void initialize() {
@@ -134,46 +155,35 @@ class TaskProvider extends ChangeNotifier {
     });
   }
 
-  Future<void> deleteSelected({bool deleteFile = false}) async {
-    await operateTasks(OperateTasksRequest(
-      ids: _selectedTaskIds.toList(),
-      operate: Operate.OpDelete,
-    ));
-    _tasks.removeWhere((t) => _selectedTaskIds.contains(t.id));
-    _selectedTaskIds.clear();
+  /// 操作单个任务，删除时同时从本地列表移除
+  Future<void> operateTask(String id, Operate operate) async {
+    await operateTasks(OperateTasksRequest(ids: [id], operate: operate));
+    if (operate == Operate.OpDelete) {
+      _tasks.removeWhere((t) => t.id == id);
+      notifyListeners();
+    }
+  }
+
+  void toggleFilter({required bool download, required TaskStatusFilter status}) {
+    if (download) {
+      _dlFilter = _dlFilter == status ? null : status;
+    } else {
+      _ulFilter = _ulFilter == status ? null : status;
+    }
     notifyListeners();
   }
 
-  void setFilter(FilterType filter) {
-    _currentFilter = filter;
+  /// 重置两栏筛选（「全部」）
+  void resetFilters() {
+    if (_dlFilter == null && _ulFilter == null) return;
+    _dlFilter = null;
+    _ulFilter = null;
     notifyListeners();
   }
 
   void setSearchQuery(String query) {
+    if (_searchQuery == query) return;
     _searchQuery = query;
-    notifyListeners();
-  }
-
-  void toggleSelection(String taskId) {
-    if (_selectedTaskIds.contains(taskId)) {
-      _selectedTaskIds.remove(taskId);
-    } else {
-      _selectedTaskIds.add(taskId);
-    }
-    notifyListeners();
-  }
-
-  void toggleSelectAll() {
-    if (_selectedTaskIds.length == _filteredTasks.length) {
-      _selectedTaskIds.clear();
-    } else {
-      _selectedTaskIds = _filteredTasks.map((t) => t.id).toSet();
-    }
-    notifyListeners();
-  }
-
-  void clearSelection() {
-    _selectedTaskIds.clear();
     notifyListeners();
   }
 

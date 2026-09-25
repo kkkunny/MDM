@@ -31,6 +31,7 @@ class AppButton extends StatelessWidget {
     IconData? icon,
     bool isLoading = false,
     double? width,
+    double? height,
   }) => AppButton(
     text: text,
     onPressed: onPressed,
@@ -39,6 +40,7 @@ class AppButton extends StatelessWidget {
     icon: icon,
     isLoading: isLoading,
     width: width,
+    height: height,
   );
 
   factory AppButton.danger({
@@ -47,6 +49,7 @@ class AppButton extends StatelessWidget {
     IconData? icon,
     bool isLoading = false,
     double? width,
+    double? height,
   }) => AppButton(
     text: text,
     onPressed: onPressed,
@@ -55,6 +58,7 @@ class AppButton extends StatelessWidget {
     icon: icon,
     isLoading: isLoading,
     width: width,
+    height: height,
   );
 
   factory AppButton.outlined({
@@ -63,20 +67,27 @@ class AppButton extends StatelessWidget {
     Color? color,
     IconData? icon,
     double? width,
+    double? height,
   }) => AppButton(
     text: text,
     onPressed: onPressed,
     backgroundColor: Colors.transparent,
-    textColor: color ?? Colors.white70,
+    textColor: color ?? kTextSecondary,
     icon: icon,
     isOutlined: true,
     width: width,
+    height: height,
   );
 
   @override
   Widget build(BuildContext context) {
     final bgColor = backgroundColor ?? kPrimary;
     final txtColor = textColor ?? Colors.white;
+    final gradient = isOutlined
+        ? null
+        : bgColor == kPrimary
+            ? kPrimaryGradient
+            : LinearGradient(colors: [bgColor, bgColor.withValues(alpha: 0.85)]);
 
     return Material(
       color: Colors.transparent,
@@ -88,19 +99,13 @@ class AppButton extends StatelessWidget {
           height: height ?? 48,
           padding: const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
-            gradient: isOutlined
-                ? null
-                : LinearGradient(colors: [bgColor, bgColor.withValues(alpha: 0.8)]),
+            gradient: gradient,
             color: isOutlined ? Colors.transparent : null,
             borderRadius: BorderRadius.circular(12),
             border: isOutlined ? Border.all(color: txtColor.withValues(alpha: 0.3)) : null,
             boxShadow: isOutlined
                 ? null
-                : [BoxShadow(
-                    color: bgColor.withValues(alpha: 0.4),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  )],
+                : [BoxShadow(color: bgColor.withValues(alpha: 0.32), blurRadius: 12, offset: const Offset(0, 5))],
           ),
           child: Center(
             child: isLoading

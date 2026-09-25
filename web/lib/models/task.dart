@@ -12,46 +12,86 @@ extension TaskPhaseExtension on TaskPhase {
     TaskPhase.TpUpPaused => '暂停上传',
     TaskPhase.TpUpFailed => '上传失败',
     TaskPhase.TpUpCompleted => '上传完成',
-    _ => 'Unknown',
+    _ => '未知状态',
   };
 
   bool get isDownload => name.startsWith('TpDown');
+
+  bool get isUpload => name.startsWith('TpUp');
 }
 
-class DownloadStats {
-  final int totalTasks;
-  final int downloading;
-  final int completed;
-  final int paused;
-  final int failed;
-  final int totalSpeed;
-  final int totalDownloaded;
+extension TaskProgressExtension on Task {
+  /// 已传输字节数（下载任务为已下载，上传任务为已上传）
+  int get doneBytes => phase.isDownload
+      ? downloadStats.size.toInt()
+      : uploadStats.size.toInt();
+
+  /// 0.0 ~ 1.0 的进度（上传任务的已上传字节可能超过文件大小，需裁剪）
+  double get progress {
+    final total = size.toInt();
+    if (total <= 0) return 0;
+    return (doneBytes / total).clamp(0.0, 1.0);
+  }
+
+  int get speed => (phase.isDownload ? downloadStats.speed : uploadStats.speed).toInt();
+
+  /// 预计剩余时间，速度未知或已完成时为 null
+  Duration? get remaining {
+    if (speed <= 0) return null;
+    final left = size.toInt() - doneBytes;
+    if (left <= 0) return null;
+    return Duration(seconds: (left / speed).round());
+  }
+
+  DateTime get createdAtTime =>
+      DateTime.fromMillisecondsSinceEpoch(createdAt.toInt() * 1000);
+}
+
+/// 首页统计口径
+class OverviewStats {
+  final int downloadSpeed;
+  final int uploadSpeed;
+
+  /// 下载任务已下载字节总数
+  final int downloaded;
+
+  /// 下载任务文件大小总数
   final int totalSize;
 
-  DownloadStats({
-    required this.totalTasks,
-    required this.downloading,
-    required this.completed,
-    required this.paused,
-    required this.failed,
-    required this.totalSpeed,
-    required this.totalDownloaded,
+  const OverviewStats({
+    required this.downloadSpeed,
+    required this.uploadSpeed,
+    required this.downloaded,
     required this.totalSize,
   });
 
-  factory DownloadStats.fromTasks(List<Task> tasks) {
-    final active = [TaskPhase.TpDownRunning, TaskPhase.TpDownQueued];
-    return DownloadStats(
-      totalTasks: tasks.length,
-      downloading: tasks.where((t) => active.contains(t.phase)).length,
-      completed: tasks.where((t) => t.phase == TaskPhase.TpDownCompleted).length,
-      paused: tasks.where((t) => t.phase == TaskPhase.TpDownPaused).length,
-      failed: tasks.where((t) => t.phase == TaskPhase.TpDownFailed).length,
-      totalSpeed: tasks
-          .where((t) => active.contains(t.phase))
-          .fold(0, (sum, t) => sum + t.downloadStats.speed.toInt()),
-      totalDownloaded: tasks.fold(0, (sum, t) => sum + t.downloadStats.size.toInt()),
-      totalSize: tasks.fold(0, (sum, t) => sum + t.size.toInt()),
+  double get progress =>
+      totalSize > 0 ? (downloaded / totalSize).clamp(0.0, 1.0) : 0.0;
+
+  factory OverviewStats.fromTasks(List<Task> tasks) {
+    const dlActive = [TaskPhase.TpDownQueued, TaskPhase.TpDownRunning];
+    const ulActive = [TaskPhase.TpUpQueued, TaskPhase.TpUpRunning];
+
+    var downloadSpeed = 0;
+    var uploadSpeed = 0;
+    var downloaded = 0;
+    var totalSize = 0;
+    for (final task in tasks) {
+      if (task.phase.isDownload) {
+        if (dlActive.contains(task.phase)) {
+          downloadSpeed += task.downloadStats.speed.toInt();
+        }
+        downloaded += task.downloadStats.size.toInt();
+        totalSize += task.size.toInt();
+      } else if (ulActive.contains(task.phase)) {
+        uploadSpeed += task.uploadStats.speed.toInt();
+      }
+    }
+    return OverviewStats(
+      downloadSpeed: downloadSpeed,
+      uploadSpeed: uploadSpeed,
+      downloaded: downloaded,
+      totalSize: totalSize,
     );
   }
 }
