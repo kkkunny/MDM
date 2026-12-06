@@ -94,7 +94,11 @@ func AutoManageTasks(ctx context.Context) error {
 				if entry.IsDir() {
 					return nil
 				}
-				existTempFile = existTempFile || strings.HasSuffix(strings.ToLower(entry.Name()), ".xltd")
+				info, err := stlerr.ErrorWith(entry.Info())
+				if err != nil {
+					return err
+				}
+				existTempFile = existTempFile || (strings.HasSuffix(strings.ToLower(entry.Name()), ".xltd") && info.Size() != 0)
 				return nil
 			}))
 			if err != nil {
